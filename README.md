@@ -4,10 +4,20 @@ IsStreamerLive is a Twitch streamer monitoring application built with Python and
 
 ## Features
 
-- **Live Status Monitoring**: Check if streamers are live on Twitch.
-- **Blinking Popup Alerts**: Display a blinking popup when a streamer goes live.
-- **Streamer Management**: Add, delete, and mute streamers.
-- **Streamer Info**: View detailed information about a streamer, including the current game, stream title, tags, and duration.
+- **Live Status Monitoring**: Checks every 10 seconds which streamers are live, with game, viewer count and uptime. Live streamers are listed first.
+- **Live Alerts**: A notification card appears in the top-right corner when a streamer goes live. Click it to open the stream.
+- **Streamer Management**: Add, remove, and mute streamers. Muted streamers don't trigger alerts.
+- **Streamer Info**: View the current game, stream title, tags, viewers and uptime, or the last stream's details when offline.
+- **Dark UI**: Avatars, a right-click menu and keyboard shortcuts.
+
+### Shortcuts
+
+| Action | How |
+| --- | --- |
+| Add streamer | Type a username and press <kbd>Enter</kbd> |
+| Show info | Double-click a row or press <kbd>Enter</kbd> |
+| Remove streamer | <kbd>Delete</kbd> |
+| More actions | Right-click a row |
 
 ## Requirements
 
