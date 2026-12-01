@@ -1,4 +1,6 @@
 import os
+import queue
+import time
 import requests
 import threading
 import tkinter as tk
@@ -8,7 +10,7 @@ from dotenv import load_dotenv
 from addUser import adduser  # Assuming this function is used to add a new user
 import configparser
 from PIL import Image, ImageTk
-from logos import get_logos, get_logo  # Assuming these functions handle logos retrieval
+from logos import ensure_logo, logo_path
 from getData import get_data  # Assuming this function retrieves data for a streamer
 import datetime
 
@@ -37,12 +39,13 @@ def create_blinking_popup(streamer_name):
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     
-    image_path = "assets/logos/"+streamer_name+".jpg"
-    image = Image.open(image_path).resize((60, 60))
-    photo = ImageTk.PhotoImage(image)
+    photo = load_logo(streamer_name, 60)
 
-    label = tk.Label(popup, text=f"  {streamer_name} is live!", font=("Helvetica", 25), image=photo, compound='left')
-    label.image=photo
+    if photo:
+        label = tk.Label(popup, text=f"  {streamer_name} is live!", font=("Helvetica", 25), image=photo, compound='left')
+        label.image = photo
+    else:
+        label = tk.Label(popup, text=f"{streamer_name} is live!", font=("Helvetica", 25))
     label.pack(pady=20, expand=True)
     
     popup.update()
@@ -77,39 +80,81 @@ def create_blinking_popup(streamer_name):
 
     # Store the popup in the dictionary
     popup_windows[streamer_name] = popup
-live_data = []
-# Function to check if streamers are live
+def load_logo(name, size):
+    """Return a PhotoImage of the streamer's logo, or None if it can't be loaded."""
+    path = ensure_logo(name)
+    if not path:
+        return None
+    try:
+        return ImageTk.PhotoImage(Image.open(path).resize((size, size)))
+    except Exception as e:
+        print(f"Could not open logo for {name}: {e}")
+        return None
+
+
+POLL_SECONDS = 2
+live_now = set()             # lowercase logins currently live (last known)
+status_queue = queue.Queue()  # results from the polling thread -> Tk main thread
+
+
+def fetch_live_logins(names):
+    """Return the set of lowercase logins (from `names`) that are live right now."""
+    live = set()
+    headers = {
+        'Authorization': 'Bearer ' + os.getenv('api_key'),
+        'Client-Id': os.getenv('client_id')
+    }
+    for i in range(0, len(names), 100):  # Twitch allows up to 100 logins per request
+        params = [('user_login', n) for n in names[i:i + 100]]
+        response = requests.get('https://api.twitch.tv/helix/streams',
+                                params=params, headers=headers, timeout=10)
+        response.raise_for_status()
+        live.update(s['user_login'].lower() for s in response.json().get('data', []))
+    return live
+
+
+def poll_worker():
+    # Runs in a background thread: only network calls here, never Tk calls.
+    while True:
+        names = [n for n in list(name_list) if not isMuted(n)]
+        try:
+            status_queue.put(fetch_live_logins(names))
+        except Exception as e:
+            print(f"Error checking live status: {e}")
+        time.sleep(POLL_SECONDS)
+
+
+def process_status_queue():
+    # Runs on the Tk main thread.
+    global live_now
+    try:
+        while True:
+            live = status_queue.get_nowait()
+            live_now = live
+            for name in list(name_list):
+                is_live = name.lower() in live and not isMuted(name)
+                if is_live and name not in notified_live_streamers:
+                    notified_live_streamers.add(name)
+                    create_blinking_popup(name)
+                elif not is_live and name in notified_live_streamers:
+                    notified_live_streamers.discard(name)
+                    popup = popup_windows.pop(name, None)
+                    if popup and popup.winfo_exists():
+                        popup.destroy()
+            refresh_table()
+    except queue.Empty:
+        pass
+    root.after(200, process_status_queue)
+
+
+def refresh_table():
+    update_table([(name, name.lower() in live_now, isMuted(name)) for name in name_list])
+
+
+# Start checking if streamers are live
 def isLive():
-    def check_streamers():
-        live_data = []
-        for name in name_list:
-            if isMuted(name):
-                live_data.append((name, False, True))  # Append (name, False, True) for muted
-                continue
-
-            url = f'https://api.twitch.tv/helix/streams?user_login={name}'
-            headers = {
-                'Authorization': 'Bearer ' + os.getenv('api_key'),
-                'Client-Id': os.getenv('client_id')
-            }
-            response = requests.get(url, headers=headers)
-            data = response.json()
-            is_live = bool(data['data'])
-            live_data.append((name, is_live, False))  # Append (name, is_live, False) for normal
-
-            if is_live and name not in notified_live_streamers:
-                create_blinking_popup(name)
-                notified_live_streamers.add(name)
-            elif not is_live and name in notified_live_streamers:
-                notified_live_streamers.remove(name)
-                if name in popup_windows:
-                    popup_windows[name].destroy()
-                    del popup_windows[name]
-
-        update_table(live_data)
-        threading.Timer(2, check_streamers).start()
-
-    check_streamers()  # Start the initial check
+    threading.Thread(target=poll_worker, daemon=True).start()
+    process_status_queue()
 
 # Function to update the table with live status
 def update_table(live_data):
@@ -138,32 +183,43 @@ def update_table(live_data):
 def add_streamer_action():
     streamer_name = entry_streamer.get().strip()
     if streamer_name:
+        streamer_name = streamer_name.lower()
         result = adduser(streamer_name)
         if result == 0:
-            get_logo(streamer_name)
-            messagebox.showinfo('Success', f'Streamer "{streamer_name}" added successfully.')
+            ensure_logo(streamer_name)
             name_list.append(streamer_name)  # Add new streamer to list
-            update_table(name_list)  # Update table with new streamer
+            refresh_table()  # Update table with new streamer
             entry_streamer.delete(0, tk.END)  # Clear entry field after adding
+            messagebox.showinfo('Success', f'Streamer "{streamer_name}" added successfully.')
+        elif result == 2:
+            messagebox.showinfo('Already added', f'Streamer "{streamer_name}" is already in the list.')
+        else:
+            messagebox.showerror('Error', f'Twitch user "{streamer_name}" was not found.')
 
 def delete_streamer_action():
     selected_item = tree.selection()
     if selected_item:
-        streamer_name = tree.item(selected_item)['values'][0]
+        streamer_name = str(tree.item(selected_item)['values'][0])
         confirmed = messagebox.askyesno('Delete Streamer', f'Are you sure you want to delete "{streamer_name}"?')
         if confirmed:
-            os.remove(f"assets/logos/{streamer_name}.jpg")
-            name_list.remove(streamer_name)
+            if os.path.exists(logo_path(streamer_name)):
+                os.remove(logo_path(streamer_name))
+            if streamer_name in name_list:
+                name_list.remove(streamer_name)
             if streamer_name in muted_list:
                 muted_list.remove(streamer_name)
+            notified_live_streamers.discard(streamer_name)
+            popup = popup_windows.pop(streamer_name, None)
+            if popup and popup.winfo_exists():
+                popup.destroy()
             update_ini_file()  # Update the ini file
-            update_table(name_list)  # Update table after deletion
+            refresh_table()  # Update table after deletion
             messagebox.showinfo('Deleted', f'Streamer "{streamer_name}" deleted successfully.')
             
 def show_streamer_info():
     selected_item = tree.selection()
     if selected_item:
-        name = tree.item(selected_item)['values'][0]
+        name = str(tree.item(selected_item)['values'][0])
         data = get_data(name)
         
         if not data:
@@ -187,19 +243,17 @@ def show_streamer_info():
         info_window.geometry('490x370')
 
         # Load and display the streamer's image
-        image_path = f"assets/logos/{name}.jpg"
-        image = Image.open(image_path).resize((130, 130))  # Resize as needed
-        photo = ImageTk.PhotoImage(image)
-
-        image_label = tk.Label(info_window, image=photo)
-        image_label.image = photo  # Keep a reference to the image
-        image_label.grid(row=0, column=0, padx=19, pady=10, sticky="nw")
+        photo = load_logo(name, 130)
+        if photo:
+            image_label = tk.Label(info_window, image=photo)
+            image_label.image = photo  # Keep a reference to the image
+            image_label.grid(row=0, column=0, padx=19, pady=10, sticky="nw")
 
         # Display streamer's data
         text_info = f"Name: {streamer_data['display_name']}\n" \
                     f"Game: {streamer_data['game_name']}\n" \
                     f"Title: {streamer_data['title']}\n" \
-                    f"Tags: {', '.join(streamer_data['tags'])}\n" \
+                    f"Tags: {', '.join(streamer_data['tags'] or [])}\n" \
                     f"Duration: {duration_str}"
         
         info_text = tk.Text(info_window, wrap="word", width=50, height=6, spacing2=6, font=("Helvetica", 12))
@@ -209,9 +263,6 @@ def show_streamer_info():
         info_text.config(spacing1=7)
         info_text.config(spacing2=7)
         info_text.config(spacing3=7)
-
-        # Run the new window's main loop
-        info_window.mainloop()
         
 def isMuted(name):
     return name in muted_list
@@ -219,13 +270,13 @@ def isMuted(name):
 def mute_streamer_action():
     selected_item = tree.selection()
     if selected_item:
-        streamer_name = tree.item(selected_item)['values'][0]
+        streamer_name = str(tree.item(selected_item)['values'][0])
         if isMuted(streamer_name):
             muted_list.remove(streamer_name)
         else:
             muted_list.append(streamer_name)
         update_ini_file()  # Update the ini file
-        update_table(isLive())  # Update table after muting/unmuting
+        refresh_table()  # Update table after muting/unmuting
         status = "muted" if isMuted(streamer_name) else "unmuted"
         messagebox.showinfo('Mute/Unmute', f'Streamer "{streamer_name}" has been {status}.')
 
@@ -245,7 +296,7 @@ names = config['DEFAULT'].get('names', '')
 name_list = [name.strip() for name in names.split(',') if name.strip()]
 
 muted = config['DEFAULT'].get('muted', '')
-muted_list = [mut.strip() for mut in muted.split(',') if mut.strip()]
+muted_list = [mut.strip() for mut in muted.split(',') if mut.strip() and mut.strip() in name_list]
 
 # Create the main application window
 root = tk.Tk()
